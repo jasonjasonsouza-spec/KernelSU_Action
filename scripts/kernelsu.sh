@@ -197,6 +197,43 @@ ksu_install() {
 	grep -q 'drivers/kernelsu/Kconfig' "${KERNEL_DIR}/drivers/Kconfig" \
 		|| die "drivers/Kconfig was not wired up for kernelsu"
 
+	# KernelSU-Next's 5.4 legacy line maps copy_to_kernel_nofault() to
+	# probe_kernel_write(), but some 5.4 vendor kernels (including Motorola
+	# holi) expose copy_to_kernel_nofault() and do not export probe_kernel_write().
+	# Keep probe_kernel_write fallback for kernels that do not provide the newer
+	# no-fault API, but prefer the API already present in this kernel tree.
+	local patch_memory="${ksu_dir}/kernel/hook/patch_memory.c"
+	if [ "$variant" = "kernelsu-next" ] &&
+	   grep -q 'copy_to_kernel_nofault' "${KERNEL_DIR}/include/linux/uaccess.h" &&
+	   [ -f "$patch_memory" ] &&
+	   grep -q 'probe_kernel_write' "$patch_memory"; then
+		group "Patching KernelSU memory copy API"
+		local patched_memory="${patch_memory}.compat"
+		awk '
+			/^#include "patch_memory.h"/ {
+				print
+				if (!uaccess_added) {
+					print "#include <linux/uaccess.h>"
+					uaccess_added = 1
+				}
+				next
+			}
+			/^\/\/ copy_to_kernel_nofault\(\) was introduced in 5\.8;/ { skipping = 1; next }
+			skipping {
+				if ($0 ~ /^#endif$/) { skipping = 0 }
+				next
+			}
+			{ print }
+		' "$patch_memory" >"$patched_memory" &&
+			mv "$patched_memory" "$patch_memory" ||
+			{ rm -f "$patched_memory"; die "failed to patch KernelSU copy-to-kernel API"; }
+		grep -q 'copy_to_kernel_nofault(map, src, len)' "$patch_memory" &&
+			! grep -q 'probe_kernel_write' "$patch_memory" ||
+			{ rm -f "$patched_memory"; die "KernelSU memory copy compatibility patch did not apply"; }
+		ok "configured KernelSU to use copy_to_kernel_nofault"
+		endgroup
+	fi
+
 	# Confirm we landed on the ref we asked for, catching the silent fallback.
 	local head_desc head_sha
 	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
